@@ -2,7 +2,8 @@
 # OCR -> Multi-model (Gemini + Groq + Cloudflare) -> consensus "N.abc" -> click-through overlay.
 # Browser keeps focus; overlay never activates. No tab switching, no capture flicker.
 
-import sys, os, re, threading, time, logging
+import sys, os, re, threading, time, logging, ctypes
+from ctypes import wintypes
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -199,9 +200,9 @@ def _query_cloudflare(prompt: str) -> str | None:
 def _select_best_answer(votes: dict[str, str | None]) -> str | None:
     """
     Pick the most suitable & correct answer across all active models:
-    1. Exact consensus count (majority wins).
-    2. Position consensus fallback (if one model had a slightly different 3-char snippet for the same option index).
-    3. Tie-breaker priority: gemini -> groq -> cloudflare.
+1. Exact consensus count (majority wins).
+2. Position consensus fallback (if one model had a slightly different 3-char snippet for the same option index).
+3. Tie-breaker priority: gemini -> groq -> cloudflare.
     """
     valid = [(provider, ans) for provider, ans in votes.items() if ans]
     if not valid:
@@ -323,6 +324,65 @@ class Overlay(QWidget):
         p.setFont(self._font)
         p.drawText(self.rect(), Qt.AlignLeft | Qt.AlignVCenter, self._text)
 
+# ---------- Global Hotkeys (Ctrl+F1 Pause, Ctrl+F2 Resume) ----------
+MOD_CONTROL = 0x0002
+MOD_NOREPEAT = 0x4000
+VK_F1 = 0x70
+VK_F2 = 0x71
+WM_HOTKEY = 0x0312
+HOTKEY_PAUSE_ID = 1
+HOTKEY_RESUME_ID = 2
+
+class GlobalHotkeyListener(QObject):
+    pause_requested = Signal()
+    resume_requested = Signal()
+
+    def __init__(self):
+        super().__init__()
+        self._stop_event = threading.Event()
+        self._thread_id = None
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def start(self):
+        self._thread.start()
+
+    def stop(self):
+        self._stop_event.set()
+        if self._thread_id:
+            ctypes.windll.user32.PostThreadMessageW(self._thread_id, 0x0012, 0, 0)  # WM_QUIT
+
+    def _run(self):
+        user32 = ctypes.windll.user32
+        self._thread_id = ctypes.windll.kernel32.GetCurrentThreadId()
+
+        reg1 = user32.RegisterHotKey(None, HOTKEY_PAUSE_ID, MOD_CONTROL | MOD_NOREPEAT, VK_F1)
+        reg2 = user32.RegisterHotKey(None, HOTKEY_RESUME_ID, MOD_CONTROL | MOD_NOREPEAT, VK_F2)
+
+        if not reg1:
+            log.warning("hotkey: failed to register Ctrl+F1 (may already be in use)")
+        if not reg2:
+            log.warning("hotkey: failed to register Ctrl+F2 (may already be in use)")
+        if reg1 or reg2:
+            log.info("hotkeys active: Ctrl+F1 = PAUSE, Ctrl+F2 = RESUME")
+
+        msg = wintypes.MSG()
+        while not self._stop_event.is_set():
+            ret = user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
+            if ret <= 0:
+                break
+            if msg.message == WM_HOTKEY:
+                if msg.wParam == HOTKEY_PAUSE_ID:
+                    log.info("hotkey: Ctrl+F1 pressed -> PAUSE")
+                    self.pause_requested.emit()
+                elif msg.wParam == HOTKEY_RESUME_ID:
+                    log.info("hotkey: Ctrl+F2 pressed -> RESUME")
+                    self.resume_requested.emit()
+            user32.TranslateMessage(ctypes.byref(msg))
+            user32.DispatchMessageW(ctypes.byref(msg))
+
+        user32.UnregisterHotKey(None, HOTKEY_PAUSE_ID)
+        user32.UnregisterHotKey(None, HOTKEY_RESUME_ID)
+
 # ---------- relay ----------
 class Relay(QObject):
     hit = Signal(str)
@@ -334,6 +394,7 @@ class Relay(QObject):
         self.timer.setSingleShot(True)
         self.timer.timeout.connect(self.tick)
         self._busy = False
+        self._paused = False
         self._cycle = 0
         self._work_done.connect(self._on_work_done, Qt.QueuedConnection)
 
@@ -341,17 +402,44 @@ class Relay(QObject):
         log.info("relay started — first capture in %d ms, then %d ms between cycles",
                  CONFIG["first_capture_interval_ms"],
                  CONFIG["capture_interval_ms"])
-        self.timer.start(CONFIG["first_capture_interval_ms"])
+        if not self._paused:
+            self.timer.start(CONFIG["first_capture_interval_ms"])
+
+    @Slot()
+    def pause(self):
+        if self._paused:
+            log.debug("relay: already paused")
+            return
+        self._paused = True
+        self.timer.stop()
+        log.info("relay PAUSED via Ctrl+F1")
+
+    @Slot()
+    def resume(self):
+        if not self._paused:
+            log.debug("relay: already running")
+            return
+        self._paused = False
+        log.info("relay RESUMED via Ctrl+F2 — next capture in %d ms",
+                 CONFIG["capture_interval_ms"])
+        if not self._busy:
+            self.timer.start(CONFIG["capture_interval_ms"])
 
     @Slot()
     def _on_work_done(self):
         # Runs on the main thread after the worker finishes.
         self._busy = False
+        if self._paused:
+            log.debug("relay: paused — skipping next timer start")
+            return
         log.debug("relay: next cycle in %d ms (post-cycle delay)",
                   CONFIG["capture_interval_ms"])
         self.timer.start(CONFIG["capture_interval_ms"])
 
     def tick(self):
+        if self._paused:
+            log.debug("tick: skipped — paused")
+            return
         if self._busy:
             log.warning("tick: skipped — still busy")
             return
@@ -386,7 +474,8 @@ class Relay(QObject):
                 return
 
             log.info("work: display=%r", display)
-            self.hit.emit(display)
+            if not self._paused:
+                self.hit.emit(display)
         except Exception:
             log.exception("work: unhandled exception")
             self.hit.emit("")
@@ -436,8 +525,17 @@ def main():
     app = QApplication(sys.argv)
     overlay = Overlay()
     overlay.show()
+
     relay = Relay()
     relay.hit.connect(overlay.set_text)
+
+    hotkeys = GlobalHotkeyListener()
+    hotkeys.pause_requested.connect(relay.pause, Qt.QueuedConnection)
+    hotkeys.resume_requested.connect(relay.resume, Qt.QueuedConnection)
+    hotkeys.start()
+
+    app.aboutToQuit.connect(hotkeys.stop)
+
     relay.start()
     sys.exit(app.exec())
 
